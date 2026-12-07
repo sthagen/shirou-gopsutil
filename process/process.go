@@ -379,7 +379,8 @@ func (p *Process) CPUPercentWithContext(ctx context.Context) (float64, error) {
 		return 0, nil
 	}
 
-	return 100 * cput.Total() / totalTime, nil
+	// Not Total(): Iowait of a process is block I/O delay, not CPU time.
+	return 100 * (cput.User + cput.System) / totalTime, nil
 }
 
 // Groups returns all group IDs(include supplementary groups) of the process as a slice of the int

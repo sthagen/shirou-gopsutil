@@ -7,13 +7,94 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/shirou/gopsutil/v4/common"
 )
+
+func TestCmdlineSliceEmptyArguments(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "42"), 0o700))
+	t.Setenv("HOST_PROC", root)
+	p := &Process{Pid: 42}
+
+	cases := []struct {
+		name    string
+		cmdline string
+		want    []string
+	}{
+		{"empty file", "", nil},
+		{"normal", "program\x00arg\x00", []string{"program", "arg"}},
+		{"trailing empty", "program\x00\x00", []string{"program", ""}},
+		{"multiple trailing empty", "program\x00arg\x00\x00\x00", []string{"program", "arg", "", ""}},
+		{"interior empty", "program\x00\x00arg\x00", []string{"program", "", "arg"}},
+		{"empty argv0", "\x00arg\x00", []string{"", "arg"}},
+		{"one empty argument", "\x00", []string{""}},
+		{"all empty", "\x00\x00", []string{"", ""}},
+		{"no final NUL", "program\x00arg", []string{"program", "arg"}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(root, "42", "cmdline"), []byte(tt.cmdline), 0o600))
+			args, err := p.CmdlineSliceWithContext(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, args)
+		})
+	}
+}
+
+func TestMemoryInfoExWithContext(t *testing.T) {
+	cases := []struct {
+		name      string
+		statm     string
+		dirty     uint64
+		wantError bool
+	}{
+		{"normal", "100 20 3 4 0 6 0\n", 0, false},
+		{"whitespace", " 100\t20  3 4 0 6 0 \n", 0, false},
+		{"legacy dirty field", "100 20 3 4 0 6 7\n", 7, false},
+		{"empty", "", 0, true},
+		{"truncated", "100 20 3 4 0 6", 0, true},
+		{"invalid data", "100 20 3 4 0 invalid 0\n", 0, true},
+		{"invalid dirty", "100 20 3 4 0 6 invalid\n", 0, true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(root, "42"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "42", "statm"), []byte(tt.statm), 0o600))
+			ctx := context.WithValue(t.Context(), common.EnvKey, common.EnvMap{
+				common.HostProcEnvKey: root,
+			})
+
+			p := &Process{Pid: 42}
+			info, err := p.MemoryInfoExWithContext(ctx)
+			if tt.wantError {
+				require.Error(t, err)
+				assert.Nil(t, info)
+				return
+			}
+			require.NoError(t, err)
+			pageSize := uint64(os.Getpagesize())
+			assert.Equal(t, &MemoryInfoExStat{
+				RSS:    20 * pageSize,
+				VMS:    100 * pageSize,
+				Shared: 3 * pageSize,
+				Text:   4 * pageSize,
+				Data:   6 * pageSize,
+				Dirty:  tt.dirty * pageSize,
+			}, info)
+		})
+	}
+}
 
 func TestFillFromfdWithContext(t *testing.T) {
 	type expect struct {
@@ -166,6 +247,21 @@ func TestSplitProcStat_fromFile(t *testing.T) {
 	}
 }
 
+func TestForegroundWithContext_commWithSpaces(t *testing.T) {
+	// comm is controlled by the process (prctl PR_SET_NAME) and may contain
+	// spaces, which must not shift the pgrp/tpgid fields.
+	procDir := t.TempDir()
+	require.NoError(t, os.Mkdir(procDir+"/4242", 0o700))
+	stat := "4242 (x 1 1 1 1) S 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n"
+	require.NoError(t, os.WriteFile(procDir+"/4242/stat", []byte(stat), 0o600))
+	t.Setenv("HOST_PROC", procDir)
+
+	p := &Process{Pid: 4242}
+	fg, err := p.ForegroundWithContext(context.Background())
+	require.NoError(t, err)
+	assert.False(t, fg)
+}
+
 func TestFillFromCommWithContext(t *testing.T) {
 	pids, err := os.ReadDir("testdata/linux/")
 	require.NoError(t, err)
@@ -235,6 +331,100 @@ func TestFillFromTIDStatWithContext_lx_brandz(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, cpuTimes.Iowait)
 	}
+}
+
+func TestNiceFromStat(t *testing.T) {
+	const (
+		pid  = 4242
+		nice = 7
+	)
+
+	// /proc/[pid]/stat: a normal, non real-time process reports 20+nice as its
+	// scheduling priority and the niceness itself in the next field.
+	fields := []string{
+		"S", "1", strconv.Itoa(pid), strconv.Itoa(pid), "0", "-1", "4194560", // 3..9
+		"100", "0", "0", "0", // 10..13
+		"1", "2", "0", "0", // 14..17
+		strconv.Itoa(20 + nice), strconv.Itoa(nice), "1", "0", "12345", // 18..22
+	}
+	for len(fields) < 50 { // pad up to and including field 52
+		fields = append(fields, "0")
+	}
+
+	dir := t.TempDir()
+	pidDir := filepath.Join(dir, strconv.Itoa(pid))
+	require.NoError(t, os.MkdirAll(pidDir, 0o750))
+	stat := strconv.Itoa(pid) + " (test) " + strings.Join(fields, " ") + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(pidDir, "stat"), []byte(stat), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(pidDir, "status"), []byte("Name:\ttest\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(pidDir, "limits"), []byte(
+		"Limit                     Soft Limit           Hard Limit           Units     \n"+
+			"Max nice priority         0                    0                              \n"+
+			"Max realtime priority     0                    0                              \n"), 0o600))
+	t.Setenv("HOST_PROC", dir)
+
+	p := &Process{Pid: pid}
+
+	gotNice, err := p.NiceWithContext(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, int32(nice), gotNice)
+
+	rlimits, err := p.RlimitUsageWithContext(context.Background(), true)
+	require.NoError(t, err)
+
+	found := map[int32]uint64{}
+	for _, rl := range rlimits {
+		found[rl.Resource] = rl.Used
+	}
+	// RLIMIT_NICE reports the niceness in the encoding used by the limits
+	// themselves, where the nice ceiling is 20-rlim_cur.
+	assert.Equal(t, uint64(20-nice), found[RLIMIT_NICE])
+	assert.Equal(t, uint64(0), found[RLIMIT_RTPRIO])
+}
+
+func TestCPUPercentExcludesBlockIODelay(t *testing.T) {
+	const pid = 4243
+	const userTicks, systemTicks, blockDelayTicks = 1500, 500, 50000
+	const uptimeSec = 1000        // the host booted this many seconds ago
+	const startAfterBootSec = 900 // the process started this long after boot
+	const lifeSec = uptimeSec - startAfterBootSec
+
+	// The fake clock does not move during the test, so the process life is
+	// exactly lifeSec.
+	synctest.Test(t, func(t *testing.T) {
+		// BootTime reads btime in stat, or uptime inside a docker or lxc guest.
+		dir := t.TempDir()
+		btime := strconv.FormatInt(time.Now().Unix()-uptimeSec, 10)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "stat"), []byte("btime "+btime+"\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "uptime"), []byte(strconv.Itoa(uptimeSec)+".00 0.00\n"), 0o600))
+
+		fields := make([]string, 50)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[0] = "S"                                                // field 3, state
+		fields[11] = strconv.Itoa(userTicks)                           // field 14, utime
+		fields[12] = strconv.Itoa(systemTicks)                         // field 15, stime
+		fields[19] = strconv.Itoa(startAfterBootSec * int(clockTicks)) // field 22, starttime
+		fields[39] = strconv.Itoa(blockDelayTicks)                     // field 42, delayacct_blkio_ticks
+
+		pidDir := filepath.Join(dir, strconv.Itoa(pid))
+		require.NoError(t, os.MkdirAll(pidDir, 0o750))
+		stat := strconv.Itoa(pid) + " (blocked) " + strings.Join(fields, " ") + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(pidDir, "stat"), []byte(stat), 0o600))
+		t.Setenv("HOST_PROC", dir)
+
+		p := &Process{Pid: pid}
+		// The block I/O delay is read, so the next check means something.
+		times, err := p.TimesWithContext(t.Context())
+		require.NoError(t, err)
+		assert.InDelta(t, float64(blockDelayTicks)/float64(clockTicks), times.Iowait, 1e-9)
+
+		got, err := p.CPUPercentWithContext(t.Context())
+		require.NoError(t, err)
+		cpuSec := float64(userTicks+systemTicks) / float64(clockTicks)
+		assert.InDelta(t, 100*cpuSec/lifeSec, got, 1e-9)
+	})
 }
 
 func TestProcessMemoryMaps(t *testing.T) {

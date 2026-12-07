@@ -5,10 +5,14 @@ package disk
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/shirou/gopsutil/v4/common"
 )
 
 func Test_parseFieldsOnMountinfo(t *testing.T) {
@@ -112,6 +116,9 @@ func Test_parseFieldsOnMountinfo_issue2100(t *testing.T) {
 		// btrfs non-top subvolume (rootDir "/sub1", subvol=/sub1):
 		// must NOT be treated as a bind mount and must survive all=false.
 		"362 80 0:67 /sub1 /mnt/bar rw,relatime - btrfs /dev/sdd rw,space_cache=v2,subvolid=256,subvol=/sub1",
+		// btrfs subvolume whose name has a space: the kernel escapes both
+		// rootDir and subvol=, so it is not a bind mount either.
+		`367 80 0:67 /my\040vol /mnt/vol rw,relatime - btrfs /dev/sdd rw,space_cache=v2,subvolid=257,subvol=/my\040vol`,
 		// zfs dataset (source "pool/dataset" is not "/"-prefixed): must survive all=false.
 		"363 80 0:70 / /data rw,noatime - zfs pool/dataset rw",
 		// a real bind mount (rootDir != "/", no subvol option): must be dropped when all=false.
@@ -131,9 +138,102 @@ func Test_parseFieldsOnMountinfo_issue2100(t *testing.T) {
 	expected := []PartitionStat{
 		{Device: "/dev/sdd", Mountpoint: "/mnt/foo", Fstype: "btrfs", Opts: []string{"rw", "noatime"}},
 		{Device: "/dev/sdd", Mountpoint: "/mnt/bar", Fstype: "btrfs", Opts: []string{"rw", "relatime"}},
+		{Device: "/dev/sdd", Mountpoint: "/mnt/vol", Fstype: "btrfs", Opts: []string{"rw", "relatime"}},
 		{Device: "pool/dataset", Mountpoint: "/data", Fstype: "zfs", Opts: []string{"rw", "noatime"}},
 	}
 	assert.Equal(t, expected, actual)
+}
+
+// Test_parseFieldsOnMountinfo_escapedMountpoint checks that the octal escapes
+// the kernel writes for space, tab, newline and backslash (see mangle() in
+// fs/proc_namespace.c and getmntent(3)) are decoded, and that any other byte,
+// including '"' and non-UTF-8 bytes, is kept as is.
+func Test_parseFieldsOnMountinfo_escapedMountpoint(t *testing.T) {
+	lines := []string{
+		`36 35 8:1 / /mnt/my\040disk rw - ext4 /dev/sda1 rw`,
+		`37 35 8:2 / /mnt/tab\011and\134backslash rw - ext4 /dev/sda2 rw`,
+		`38 35 8:3 / /mnt/"quoted"\040dir rw - ext4 /dev/sda3 rw`,
+		"39 35 8:4 / /mnt/caf\xe9 rw - ext4 /dev/sda4 rw",
+	}
+
+	actual, err := parseFieldsOnMountinfo(context.Background(), lines, true, nil, "")
+	require.NoError(t, err)
+
+	expected := []string{
+		"/mnt/my disk",
+		"/mnt/tab\tand\\backslash",
+		`/mnt/"quoted" dir`,
+		"/mnt/caf\xe9",
+	}
+	require.Len(t, actual, len(expected))
+	for i, want := range expected {
+		assert.Equalf(t, want, actual[i].Mountpoint, "line %q", lines[i])
+	}
+}
+
+func Test_parseFieldsOnMounts_escapedMountpoint(t *testing.T) {
+	lines := []string{
+		`/dev/sda1 /mnt/"quoted"\040dir ext4 rw 0 0`,
+	}
+
+	actual := parseFieldsOnMounts(lines, true, nil)
+	require.Len(t, actual, 1)
+	assert.Equal(t, `/mnt/"quoted" dir`, actual[0].Mountpoint)
+}
+
+// Test_parseFields_unicodeSpaceMountpoint checks that a mount point holding a
+// non-ASCII space, which the kernel does not escape, is not split into fields.
+func Test_parseFields_unicodeSpaceMountpoint(t *testing.T) {
+	mountinfo := []string{
+		"40 35 7:0 / /media/user/a\u00a0noexec,nosuid rw,nosuid,nodev,relatime - ext4 /dev/loop0 rw",
+	}
+	actual, err := parseFieldsOnMountinfo(context.Background(), mountinfo, true, nil, "")
+	require.NoError(t, err)
+	require.Len(t, actual, 1)
+	assert.Equal(t, "/media/user/a\u00a0noexec,nosuid", actual[0].Mountpoint)
+	assert.Equal(t, []string{"rw", "nosuid", "nodev", "relatime"}, actual[0].Opts)
+
+	mounts := []string{
+		"/dev/loop0 /media/user/a\u00a0noexec,nosuid ext4 rw,nosuid,nodev,relatime 0 0",
+	}
+	actualMounts := parseFieldsOnMounts(mounts, true, nil)
+	require.Len(t, actualMounts, 1)
+	assert.Equal(t, "/media/user/a\u00a0noexec,nosuid", actualMounts[0].Mountpoint)
+	assert.Equal(t, []string{"rw", "nosuid", "nodev", "relatime"}, actualMounts[0].Opts)
+}
+
+// Test_parseFields_escapedDevice checks that the device is decoded with the
+// same \ooo unescaping as the mount point: the kernel mangles the device,
+// mountinfo root and mountinfo source fields exactly like the mount point,
+// so a device path containing a space (e.g. a /dev/disk/by-label name or an
+// NFS export) must not be reported in its escaped form.
+func Test_parseFields_escapedDevice(t *testing.T) {
+	mounts := []string{
+		`/dev/disk/by-label/MY\040USB /mnt/usb vfat rw 0 0`,
+	}
+	actualMounts := parseFieldsOnMounts(mounts, true, nil)
+	require.Len(t, actualMounts, 1)
+	assert.Equal(t, "/dev/disk/by-label/MY USB", actualMounts[0].Device)
+
+	mountinfo := []string{
+		// device taken from the source field
+		`40 35 8:1 / /mnt/usb rw - vfat /dev/disk/by-label/MY\040USB rw`,
+		// NFS source whose export path contains a space
+		`41 35 0:99 / /mnt/share rw - nfs4 192.168.1.1:/srv/my\040share rw`,
+		// device taken from the root field (bind mount on tmpfs)
+		`42 35 0:100 /my\040dir/sub /mnt/bind rw - tmpfs tmpfs rw`,
+	}
+	expected := []string{
+		"/dev/disk/by-label/MY USB",
+		"192.168.1.1:/srv/my share",
+		"/my dir/sub",
+	}
+	actual, err := parseFieldsOnMountinfo(context.Background(), mountinfo, true, nil, "")
+	require.NoError(t, err)
+	require.Len(t, actual, len(expected))
+	for i, want := range expected {
+		assert.Equalf(t, want, actual[i].Device, "line %q", mountinfo[i])
+	}
 }
 
 func Test_parseFieldsOnMounts(t *testing.T) {
@@ -199,5 +299,70 @@ func TestGetDeviceName(t *testing.T) {
 			actual := getDeviceName(tc.input)
 			assert.Equal(t, tc.expected, actual)
 		})
+	}
+}
+
+// TestIOCountersSerialLabelWithoutDevNode checks that serial and label are read from
+// udev using the major/minor already present in /proc/diskstats, without
+// statting the device node. SELinux-confined containers deny that stat.
+func TestIOCountersSerialLabelWithoutDevNode(t *testing.T) {
+	root := t.TempDir()
+	procDir := filepath.Join(root, "proc")
+	sysDir := filepath.Join(root, "sys")
+	devDir := filepath.Join(root, "dev")
+	runDir := filepath.Join(root, "run")
+	require.NoError(t, os.MkdirAll(procDir, 0o755))
+	require.NoError(t, os.MkdirAll(sysDir, 0o755))
+	require.NoError(t, os.MkdirAll(devDir, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(runDir, "udev", "data"), 0o755))
+
+	// major 8, minor 0, nonzero counters, 14+ fields. dev/sda is not created.
+	diskstats := "   8       0 sda 1 0 2 0 3 0 4 0 0 5 6 0 0 0 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(procDir, "diskstats"), []byte(diskstats), 0o600))
+	udev := "E:ID_SERIAL=TEST_SERIAL\nE:ID_FS_LABEL=TEST_LABEL\n"
+	require.NoError(t, os.WriteFile(filepath.Join(runDir, "udev", "data", "b8:0"), []byte(udev), 0o600))
+
+	ctx := context.WithValue(context.Background(), common.EnvKey, common.EnvMap{
+		common.HostProcEnvKey: procDir,
+		common.HostSysEnvKey:  sysDir,
+		common.HostDevEnvKey:  devDir,
+		common.HostRunEnvKey:  runDir,
+	})
+
+	counters, err := IOCountersWithContext(ctx)
+	require.NoError(t, err)
+	require.Contains(t, counters, "sda")
+	assert.Equal(t, "TEST_SERIAL", counters["sda"].SerialNumber)
+	assert.Equal(t, "TEST_LABEL", counters["sda"].Label)
+}
+
+// TestSerialNumberFromSysfs checks the disk-specific fallback without udev data.
+func TestSerialNumberFromSysfs(t *testing.T) {
+	sysDir := filepath.Join(t.TempDir(), "sys")
+	for _, disk := range []struct{ name, minor, partition, partMinor string }{
+		{"sda", "0", "sda1", "1"},
+		{"sdb", "16", "sdb1", "17"},
+	} {
+		diskDir := filepath.Join(sysDir, "devices", "host0", "block", disk.name)
+		require.NoError(t, os.MkdirAll(filepath.Join(diskDir, "device"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(diskDir, "device", "model"), []byte("M "+disk.name+"    \n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(diskDir, "device", "serial"), []byte(" S  "+disk.name+"\n"), 0o600))
+		require.NoError(t, os.MkdirAll(filepath.Join(diskDir, disk.partition), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(diskDir, disk.partition, "partition"), []byte("1\n"), 0o600))
+		linksDir := filepath.Join(sysDir, "dev", "block")
+		require.NoError(t, os.MkdirAll(linksDir, 0o755))
+		require.NoError(t, os.Symlink("../../devices/host0/block/"+disk.name, filepath.Join(linksDir, "8:"+disk.minor)))
+		require.NoError(t, os.Symlink("../../devices/host0/block/"+disk.name+"/"+disk.partition, filepath.Join(linksDir, "8:"+disk.partMinor)))
+	}
+	ctx := context.WithValue(context.Background(), common.EnvKey, common.EnvMap{
+		common.HostSysEnvKey: sysDir,
+		common.HostRunEnvKey: t.TempDir(),
+	})
+	for minor, want := range map[uint32]string{
+		0: "M_sda_S_sda", 1: "M_sda_S_sda", 16: "M_sdb_S_sdb", 17: "M_sdb_S_sdb",
+	} {
+		got, err := serialNumberFromDevNum(ctx, 8, minor)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "8:%d", minor)
 	}
 }
